@@ -77,6 +77,7 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
     private final TextureView textureView;
     private final BackupImageView textureOverlayView;
     private final LinearLayout buttonsLayout;
+    private final PortraitBlurControlView portraitBlurControlView;
     private final FlashViews.ImageViewInvertable switchCameraButton;
     private final FlashViews.ImageViewInvertable flashButton;
     private final ImageView muteImageView;
@@ -277,6 +278,22 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
             flashButton.setInvert(0.6f);
         }
 
+        portraitBlurControlView = new PortraitBlurControlView(context);
+        portraitBlurControlView.setListener((enabled, strength) -> {
+            if (session != null) {
+                session.setPortraitBlur(enabled, strength);
+            }
+        });
+        addView(portraitBlurControlView, LayoutHelper.createFrame(
+                LayoutHelper.WRAP_CONTENT,
+                44,
+                Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM,
+                0,
+                0,
+                0,
+                62
+        ));
+
         muteImageView = new ImageView(context);
         muteImageView.setScaleType(ImageView.ScaleType.CENTER);
         muteImageView.setImageResource(R.drawable.video_mute);
@@ -307,6 +324,7 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
     public void setVisibility(int visibility) {
         super.setVisibility(visibility);
         buttonsLayout.setAlpha(0f);
+        portraitBlurControlView.setAlpha(0f);
         cameraContainer.setAlpha(0f);
         cameraContainer.setScaleX(setVisibilityFromPause ? 1f : 0.1f);
         cameraContainer.setScaleY(setVisibilityFromPause ? 1f : 0.1f);
@@ -402,6 +420,10 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
                 .setOutputListener(upload)
                 .setScreenFlashController(this::setScreenFlashEnabled)
                 .build();
+        session.setPortraitBlur(
+                portraitBlurControlView.isBlurEnabled(),
+                portraitBlurControlView.getBlurStrength()
+        );
         MediaController.getInstance().requestRecordAudioFocus(true);
         session.start();
         startAnimation(true, fromPaused);
@@ -439,6 +461,7 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
         visibilityAnimator = new AnimatorSet();
         visibilityAnimator.playTogether(
                 ObjectAnimator.ofFloat(buttonsLayout, View.ALPHA, open ? 1f : 0f),
+                ObjectAnimator.ofFloat(portraitBlurControlView, View.ALPHA, open ? 1f : 0f),
                 ObjectAnimator.ofFloat(cameraContainer, View.ALPHA, open ? 1f : 0f),
                 ObjectAnimator.ofFloat(cameraContainer, View.SCALE_X, open ? 1f : 0.1f),
                 ObjectAnimator.ofFloat(cameraContainer, View.SCALE_Y, open ? 1f : 0.1f),
@@ -1041,6 +1064,12 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
         flashButton.setEnabled(cameraControls
                 && capabilities != null
                 && capabilities.getFlashType() != RoundVideoSession.FlashType.NONE);
+        portraitBlurControlView.setEnabled(cameraControls);
+        portraitBlurControlView.setVisibility(
+                stateInfo != null && stateInfo.getState() == RoundVideoSession.State.PREVIEWING
+                        ? GONE
+                        : VISIBLE
+        );
         updateFlashIcon();
     }
 
