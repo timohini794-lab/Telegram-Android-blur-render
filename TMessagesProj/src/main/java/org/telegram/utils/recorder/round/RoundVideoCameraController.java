@@ -182,6 +182,8 @@ final class RoundVideoCameraController {
     private OutputPair regularFallbackPair;
     private long timelineOffsetUs;
     private volatile float zoomProgress;
+    private volatile boolean portraitBlurEnabled;
+    private volatile float portraitBlurStrength = 0.65f;
     private float maximumZoomRatio = 1f;
     private boolean torchEnabled;
     private boolean torchVerificationPending;
@@ -353,6 +355,19 @@ final class RoundVideoCameraController {
         handler.removeCallbacks(applyZoomRunnable);
         handler.post(applyZoomRunnable);
         return true;
+    }
+
+    void setPortraitBlur(boolean enabled, float strength) {
+        portraitBlurEnabled = enabled;
+        portraitBlurStrength = clamp(strength, 0f, 1f);
+        Handler handler = cameraHandler;
+        if (handler != null) {
+            handler.post(() -> {
+                if (glProcessor != null) {
+                    glProcessor.setPortraitBlur(portraitBlurEnabled, portraitBlurStrength);
+                }
+            });
+        }
     }
 
     boolean setTorchEnabled(boolean enabled) {
@@ -769,6 +784,7 @@ final class RoundVideoCameraController {
         });
         appliedDisplayRotation = displayRotationDegrees();
         glProcessor.setDisplayRotation(appliedDisplayRotation);
+        glProcessor.setPortraitBlur(portraitBlurEnabled, portraitBlurStrength);
         recordingSurface = glProcessor.start();
         if (dualActiveMode) {
             CameraSelection secondarySelection = selectionForFacing(

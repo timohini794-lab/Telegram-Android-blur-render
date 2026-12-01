@@ -123,6 +123,9 @@ final class RoundVideoGlProcessor {
     private volatile boolean started;
     /** Display rotation applied to the camera quad; see RoundVideoOverlayRenderer. */
     private volatile int displayRotation;
+    private volatile boolean portraitBlurEnabled;
+    private volatile float portraitBlurStrength = 0.65f;
+    private long portraitFrameId;
     private volatile boolean recordingStarted;
     private volatile Runnable firstFrameListener;
     private Runnable dualSwitchFrameListener;
@@ -310,6 +313,7 @@ final class RoundVideoGlProcessor {
                     : primaryTimestampRealtime;
             if (overlayRenderer != null) {
                 overlayRenderer.updateInputConfiguration(inputSize, sourceCropSize);
+                overlayRenderer.resetPortraitBlurMask();
             }
             firstCameraTimestamp = -1;
             dualSwitchFrameListener = firstSelectedFrameListener;
@@ -453,6 +457,18 @@ final class RoundVideoGlProcessor {
         });
     }
 
+    public void setPortraitBlur(boolean enabled, float strength) {
+        portraitBlurEnabled = enabled;
+        portraitBlurStrength = clamp01(strength);
+        Handler currentHandler = handler;
+        if (!started || currentHandler == null) return;
+        currentHandler.post(() -> {
+            if (overlayRenderer != null) {
+                overlayRenderer.setPortraitBlur(portraitBlurEnabled, portraitBlurStrength);
+            }
+        });
+    }
+
     public void configureSecondaryInput(
             @NonNull Size size,
             int cropSize,
@@ -582,6 +598,7 @@ final class RoundVideoGlProcessor {
                 compositionEnabled
         );
         overlayRenderer.setDisplayRotation(displayRotation);
+        overlayRenderer.setPortraitBlur(portraitBlurEnabled, portraitBlurStrength);
         GLES20.glViewport(0, 0, outputSize, outputSize);
     }
 
@@ -663,6 +680,9 @@ final class RoundVideoGlProcessor {
             int cameraTexture = secondary ? secondaryTextureId : textureId;
             surfaceTexture.updateTexImage();
             surfaceTexture.getTransformMatrix(matrix);
+            if (overlayRenderer != null) {
+                overlayRenderer.beginFrame(++portraitFrameId);
+            }
             long timestamp = surfaceTexture.getTimestamp();
             inputFrames++;
             long inputCount;

@@ -527,6 +527,8 @@ public final class RoundVideoSession {
     private FlashType flashType = FlashType.NONE;
     private float maximumZoomRatio = 1f;
     private float zoomProgress;
+    private boolean portraitBlurEnabled;
+    private float portraitBlurStrength = 0.65f;
     private boolean flashEnabled;
     private boolean screenFlashEnabled;
     private boolean cameraSwitching;
@@ -750,6 +752,15 @@ public final class RoundVideoSession {
         if (state != State.RECORDING || cameraSwitching) return false;
         zoomProgress = clamp(progress, 0f, 1f);
         return cameraController.setZoom(zoomProgress);
+    }
+
+    /** Enables or updates real-time portrait background blur for preview and recorded video. */
+    @MainThread
+    public void setPortraitBlur(boolean enabled, float strength) {
+        requireMainThread();
+        portraitBlurEnabled = enabled;
+        portraitBlurStrength = clamp(strength, 0f, 1f);
+        cameraController.setPortraitBlur(portraitBlurEnabled, portraitBlurStrength);
     }
 
     /** Enables the rear torch or requests front-camera screen flash. */

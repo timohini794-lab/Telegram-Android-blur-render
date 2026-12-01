@@ -78,6 +78,19 @@ final class RoundVideoOverlayRenderer {
             "texture2D(sTexture, vTextureCoord).a);\n" +
             "}\n";
 
+    private static final String MIX_2D_FRAGMENT_SHADER =
+            "precision mediump float;\n" +
+            "varying vec2 vTextureCoord;\n" +
+            "uniform sampler2D sTexture;\n" +
+            "uniform sampler2D bTexture;\n" +
+            "uniform sampler2D mTexture;\n" +
+            "void main() {\n" +
+            "    vec3 sharp = texture2D(sTexture, vTextureCoord).rgb;\n" +
+            "    vec3 blurred = texture2D(bTexture, vTextureCoord).rgb * 0.25;\n" +
+            "    float mask = texture2D(mTexture, vTextureCoord).a;\n" +
+            "    gl_FragColor = vec4(mix(blurred, sharp, mask), 1.0);\n" +
+            "}\n";
+
     private static final String MIX_FRAGMENT_SHADER =
             "#extension GL_OES_EGL_image_external : require\n" +
             "precision mediump float;\n" +
@@ -249,6 +262,8 @@ final class RoundVideoOverlayRenderer {
     private final Program copyProgram;
     private final TemporalProgram temporalProgram;
     private final MixProgram mixProgram;
+    private final Mix2dProgram mix2dProgram;
+    private final RoundVideoPortraitBlur portraitBlur;
     private final TransitionProgram transitionProgram;
     private final GaussianBlurProgram gaussianBlurProgram;
     private final GaussianBlurProgram switchGaussianBlurProgram;
@@ -275,6 +290,8 @@ final class RoundVideoOverlayRenderer {
     private boolean historyValid;
     private boolean switchNewFrameCaptured;
     private float newSwitchBlurRadius = -1f;
+    private long currentFrameId;
+    private long portraitCompositeFrameId;
 
     RoundVideoOverlayRenderer(
             int outputSize,
@@ -295,6 +312,8 @@ final class RoundVideoOverlayRenderer {
         );
         temporalProgram = compositionEnabled ? new TemporalProgram() : null;
         mixProgram = compositionEnabled ? new MixProgram() : null;
+        mix2dProgram = compositionEnabled ? new Mix2dProgram() : null;
+        portraitBlur = new RoundVideoPortraitBlur(outputSize);
         transitionProgram = new TransitionProgram(
                 compositionEnabled,
                 explicitTextureLod
@@ -370,6 +389,20 @@ final class RoundVideoOverlayRenderer {
         GLES20.glEnableVertexAttribArray(1);
     }
 
+    void setPortraitBlur(boolean enabled, float strength) {
+        portraitBlur.setConfig(enabled, strength);
+        portraitCompositeFrameId = 0L;
+    }
+
+    void resetPortraitBlurMask() {
+        portraitBlur.resetMask();
+        portraitCompositeFrameId = 0L;
+    }
+
+    void beginFrame(long frameId) {
+        currentFrameId = frameId;
+    }
+
     void render(
             int cameraTexture,
             @NonNull float[] textureMatrix,
@@ -378,6 +411,28 @@ final class RoundVideoOverlayRenderer {
             int outputHeight
     ) {
         GLES20.glDisable(GLES20.GL_BLEND);
+        if (portraitBlur.isActive()) {
+            int portraitTexture = ensurePortraitComposite(cameraTexture, textureMatrix);
+            if (compositionEnabled) {
+                renderTemporalBackground(
+                        cameraTexture,
+                        textureMatrix,
+                        historyWriteTexture,
+                        getHistoryWeight(frameTimeNs)
+                );
+                renderBackgroundBlur(historyWriteTexture);
+                int previousReadTexture = historyReadTexture;
+                historyReadTexture = historyWriteTexture;
+                historyWriteTexture = previousReadTexture;
+                historyValid = true;
+                lastHistoryFrameNs = frameTimeNs;
+                renderMix2d(portraitTexture, historyReadTexture, outputWidth, outputHeight);
+            } else {
+                renderTextureToOutput(portraitTexture, outputWidth, outputHeight);
+            }
+            renderWatermarks();
+            return;
+        }
         if (compositionEnabled) {
             renderTemporalBackground(
                     cameraTexture,
@@ -405,7 +460,55 @@ final class RoundVideoOverlayRenderer {
             int outputHeight
     ) {
         GLES20.glDisable(GLES20.GL_BLEND);
+        if (portraitBlur.isActive()) {
+            int portraitTexture = ensurePortraitComposite(cameraTexture, textureMatrix);
+            renderTextureToOutput(portraitTexture, outputWidth, outputHeight);
+            return;
+        }
         renderRawCameraToOutput(cameraTexture, textureMatrix, outputWidth, outputHeight);
+    }
+
+    private int ensurePortraitComposite(int cameraTexture, @NonNull float[] textureMatrix) {
+        if (portraitCompositeFrameId == currentFrameId && currentFrameId != 0L) {
+            return portraitBlur.getOutputTextureId();
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, portraitBlur.getRawFrameBufferId());
+        GLES20.glViewport(0, 0, outputSize, outputSize);
+        bindCameraProgram(cameraProgram, textureMatrix);
+        bindExternalTexture(0, cameraTexture);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        int outputTex = portraitBlur.processCurrentRawFrame(vertexBuffer, textureBuffer);
+        portraitCompositeFrameId = currentFrameId;
+        return outputTex;
+    }
+
+    private void renderMix2d(
+            int portraitTexture,
+            int backgroundTexture,
+            int outputWidth,
+            int outputHeight
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, outputWidth, outputHeight);
+        bindProgram(mix2dProgram, TEXTURE_NORMAL);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, portraitTexture);
+        bindTexture(1, backgroundTexture);
+        bindTexture(2, TEXTURE_MASK);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    private void renderTextureToOutput(
+            int textureId,
+            int outputWidth,
+            int outputHeight
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, outputWidth, outputHeight);
+        bindProgram(copyProgram, TEXTURE_NORMAL);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
     }
 
     void updateInputConfiguration(@NonNull Size inputSize, int sourceCropSize) {
@@ -414,6 +517,7 @@ final class RoundVideoOverlayRenderer {
         updateCameraTextureBuffers();
         historyValid = false;
         lastHistoryFrameNs = 0;
+        resetPortraitBlurMask();
     }
 
     void captureSwitchFrame(
@@ -526,6 +630,8 @@ final class RoundVideoOverlayRenderer {
         copyProgram.release();
         if (temporalProgram != null) temporalProgram.release();
         if (mixProgram != null) mixProgram.release();
+        if (mix2dProgram != null) mix2dProgram.release();
+        portraitBlur.release();
         transitionProgram.release();
         gaussianBlurProgram.release();
         switchGaussianBlurProgram.release();
@@ -1327,6 +1433,20 @@ final class RoundVideoOverlayRenderer {
             historyWeightHandle = GLES20.glGetUniformLocation(program, "historyWeight");
             GLES20.glUseProgram(program);
             GLES20.glUniform1i(historyTextureHandle, 1);
+        }
+    }
+
+    private static class Mix2dProgram extends Program {
+        final int blurredTextureHandle;
+        final int maskTextureHandle;
+
+        Mix2dProgram() {
+            super(TEXTURE_VERTEX_SHADER, MIX_2D_FRAGMENT_SHADER);
+            blurredTextureHandle = GLES20.glGetUniformLocation(program, "bTexture");
+            maskTextureHandle = GLES20.glGetUniformLocation(program, "mTexture");
+            GLES20.glUseProgram(program);
+            GLES20.glUniform1i(blurredTextureHandle, 1);
+            GLES20.glUniform1i(maskTextureHandle, 2);
         }
     }
 
