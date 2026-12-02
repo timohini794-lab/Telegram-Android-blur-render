@@ -20,14 +20,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Real-time iPhone-style portrait background blur for Telegram 13.4+ round videos.
- * Runs ML Kit Selfie Segmentation asynchronously on a 256x256 upright copy,
+ * Runs ML Kit Selfie Segmentation asynchronously on a 192x192 upright copy,
  * applies true 100% background premultiplied 4-pass halo-free bokeh with optical aperture
  * scaling (f/4.0 - f/1.4), and refines the silhouette via a joint bilateral + edge-trim shader.
  */
 final class RoundVideoPortraitBlur {
 
-    private static final int SEG_SIZE = 256;
-    private static final long MIN_SEG_INTERVAL_NS = 20_000_000L;
+    private static final int SEG_SIZE = 192;
+    private static final long MIN_SEG_INTERVAL_NS = 14_000_000L;
 
     private static final int TEX_RAW = 0;
     private static final int TEX_SEG_INPUT = 1;
@@ -143,7 +143,7 @@ final class RoundVideoPortraitBlur {
             "    acc += sampleBilateral(uv - dx - dy, sharp, 0.0625).xy;\n" +
             "    float refinedMask = acc.x / max(acc.y, 0.0001);\n" +
             "    float minCardinal = min(min(s1.z, s2.z), min(s3.z, s4.z));\n" +
-            "    float trimFactor = 0.38 * (1.0 - smoothstep(0.72, 0.94, refinedMask));\n" +
+            "    float trimFactor = 0.42 * (1.0 - smoothstep(0.70, 0.94, refinedMask));\n" +
             "    float trimmedMask = mix(refinedMask, min(refinedMask, (refinedMask + minCardinal) * 0.5), trimFactor);\n" +
             "    float fg = smoothstep(uEdgeLow, uEdgeHigh, trimmedMask);\n" +
             "    gl_FragColor = vec4(mix(blurred, sharp, fg), 1.0);\n" +
@@ -179,15 +179,13 @@ final class RoundVideoPortraitBlur {
 
     private Segmenter segmenter;
     private float[] rawMaskFloats;
-    private float[] smoothedMask;
     private byte[] pendingMaskBytes;
     private ByteBuffer maskUploadBuffer;
     private int pendingMaskWidth;
     private int pendingMaskHeight;
-    private int uploadedMaskWidth = SEG_SIZE;
-    private int uploadedMaskHeight = SEG_SIZE;
+    private int uploadedMaskWidth = 256;
+    private int uploadedMaskHeight = 256;
     private boolean maskDirty;
-    private boolean hasMaskHistory;
     private boolean hasMaskUploaded;
     private long lastSegSubmitNs;
 
@@ -238,7 +236,7 @@ final class RoundVideoPortraitBlur {
         segBitmap = Bitmap.createBitmap(SEG_SIZE, SEG_SIZE, Bitmap.Config.ARGB_8888);
         segExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "RoundVideoPortraitSeg");
-            t.setPriority(Thread.NORM_PRIORITY + 1);
+            t.setPriority(Thread.MAX_PRIORITY);
             return t;
         });
 
@@ -268,7 +266,6 @@ final class RoundVideoPortraitBlur {
 
     void resetMask() {
         synchronized (maskLock) {
-            hasMaskHistory = false;
             hasMaskUploaded = false;
             maskDirty = false;
         }
@@ -362,9 +359,9 @@ final class RoundVideoPortraitBlur {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[TEX_MASK]);
         GLES20.glUniform1i(compMaskHandle, 2);
 
-        float bilateralStep = 2.0f / Math.max(1, outputSize);
+        float bilateralStep = 2.4f / Math.max(1, outputSize);
         GLES20.glUniform2f(compMaskStepHandle, bilateralStep, bilateralStep);
-        float edgeLow = 0.46f + 0.10f * s;
+        float edgeLow = 0.48f + 0.10f * s;
         float edgeHigh = 0.80f + 0.08f * s;
         GLES20.glUniform1f(compEdgeLowHandle, edgeLow);
         GLES20.glUniform1f(compEdgeHighHandle, edgeHigh);
@@ -433,39 +430,14 @@ final class RoundVideoPortraitBlur {
                                 }
                             }
                             synchronized (maskLock) {
-                                if (smoothedMask == null || smoothedMask.length != count) {
-                                    smoothedMask = new float[count];
+                                if (pendingMaskBytes == null || pendingMaskBytes.length != count) {
                                     pendingMaskBytes = new byte[count];
-                                    hasMaskHistory = false;
                                 }
-                                if (hasMaskHistory) {
-                                    for (int i = 0; i < count; i++) {
-                                        float conf = rawMaskFloats[i];
-                                        float prev = smoothedMask[i];
-                                        float diff = Math.abs(conf - prev);
-                                        float value;
-                                        if (diff > 0.12f) {
-                                            value = conf;
-                                        } else {
-                                            float alpha = 0.65f + (diff / 0.12f) * 0.35f;
-                                            value = prev + alpha * (conf - prev);
-                                        }
-                                        smoothedMask[i] = value;
-                                        int b = (int) (value * 255f + 0.5f);
-                                        if (b < 0) b = 0;
-                                        else if (b > 255) b = 255;
-                                        pendingMaskBytes[i] = (byte) b;
-                                    }
-                                } else {
-                                    for (int i = 0; i < count; i++) {
-                                        float value = rawMaskFloats[i];
-                                        smoothedMask[i] = value;
-                                        int b = (int) (value * 255f + 0.5f);
-                                        if (b < 0) b = 0;
-                                        else if (b > 255) b = 255;
-                                        pendingMaskBytes[i] = (byte) b;
-                                    }
-                                    hasMaskHistory = true;
+                                for (int i = 0; i < count; i++) {
+                                    int b = (int) (rawMaskFloats[i] * 255f + 0.5f);
+                                    if (b < 0) b = 0;
+                                    else if (b > 255) b = 255;
+                                    pendingMaskBytes[i] = (byte) b;
                                 }
                                 pendingMaskWidth = w;
                                 pendingMaskHeight = h;
