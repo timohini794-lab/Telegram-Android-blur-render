@@ -20,13 +20,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Real-time iPhone-style portrait background blur for Telegram 13.4+ round videos.
- * Runs ML Kit Selfie Segmentation asynchronously on a 256x256 upright copy of the camera frame
- * and applies a halo-suppressed multi-pass bokeh shader on GPU inside the shared EGL context.
+ * Runs ML Kit Selfie Segmentation asynchronously on a lightweight 160x160 upright copy,
+ * applies premultiplied 4-pass halo-free bokeh, and snaps the matte edge to live RGB
+ * via a 9-tap joint bilateral filter on GPU.
  */
 final class RoundVideoPortraitBlur {
 
-    private static final int SEG_SIZE = 256;
-    private static final long MIN_SEG_INTERVAL_NS = 33_000_000L;
+    private static final int SEG_SIZE = 160;
+    private static final long MIN_SEG_INTERVAL_NS = 20_000_000L;
 
     private static final int TEX_RAW = 0;
     private static final int TEX_SEG_INPUT = 1;
@@ -59,71 +60,86 @@ final class RoundVideoPortraitBlur {
             "}\n";
 
     private static final String MASKED_BLUR_FRAGMENT_SHADER =
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" +
+            "precision highp float;\n" +
+            "#else\n" +
             "precision mediump float;\n" +
+            "#endif\n" +
             "varying vec2 vTextureCoord;\n" +
             "uniform sampler2D sTexture;\n" +
             "uniform sampler2D mTexture;\n" +
             "uniform vec2 uTexelOffset;\n" +
-            "uniform float uUseMask;\n" +
-            "float bgWeight(vec2 uv) {\n" +
-            "    if (uUseMask < 0.5) {\n" +
-            "        return 1.0;\n" +
+            "uniform float uFirstPass;\n" +
+            "vec4 sampleTap(vec2 uv, float kernelW) {\n" +
+            "    vec2 cUv = clamp(uv, 0.002, 0.998);\n" +
+            "    vec4 src = texture2D(sTexture, cUv);\n" +
+            "    if (uFirstPass > 0.5) {\n" +
+            "        float fg = texture2D(mTexture, vec2(cUv.x, 1.0 - cUv.y)).a;\n" +
+            "        float bg = 1.0 - smoothstep(0.08, 0.34, fg);\n" +
+            "        float w = kernelW * bg;\n" +
+            "        return vec4(src.rgb * w, w);\n" +
             "    }\n" +
-            "    float fg = texture2D(mTexture, vec2(uv.x, 1.0 - uv.y)).a;\n" +
-            "    return 1.0 - smoothstep(0.32, 0.72, fg);\n" +
+            "    return vec4(src.rgb * kernelW, src.a * kernelW);\n" +
             "}\n" +
             "void main() {\n" +
-            "    vec3 accum = vec3(0.0);\n" +
-            "    float wSum = 0.0;\n" +
             "    vec2 uv0 = vTextureCoord;\n" +
-            "    float w0 = 0.227027 * (0.08 + 0.92 * bgWeight(uv0));\n" +
-            "    accum += texture2D(sTexture, uv0).rgb * w0;\n" +
-            "    wSum += w0;\n" +
+            "    vec4 acc = sampleTap(uv0, 0.2120);\n" +
             "    vec2 o1 = uTexelOffset * 1.384615;\n" +
-            "    vec2 uv1p = clamp(uv0 + o1, 0.002, 0.998);\n" +
-            "    vec2 uv1m = clamp(uv0 - o1, 0.002, 0.998);\n" +
-            "    float w1p = 0.316216 * (0.04 + 0.96 * bgWeight(uv1p));\n" +
-            "    float w1m = 0.316216 * (0.04 + 0.96 * bgWeight(uv1m));\n" +
-            "    accum += texture2D(sTexture, uv1p).rgb * w1p;\n" +
-            "    accum += texture2D(sTexture, uv1m).rgb * w1m;\n" +
-            "    wSum += w1p + w1m;\n" +
+            "    acc += sampleTap(uv0 + o1, 0.2956);\n" +
+            "    acc += sampleTap(uv0 - o1, 0.2956);\n" +
             "    vec2 o2 = uTexelOffset * 3.230769;\n" +
-            "    vec2 uv2p = clamp(uv0 + o2, 0.002, 0.998);\n" +
-            "    vec2 uv2m = clamp(uv0 - o2, 0.002, 0.998);\n" +
-            "    float w2p = 0.070270 * (0.02 + 0.98 * bgWeight(uv2p));\n" +
-            "    float w2m = 0.070270 * (0.02 + 0.98 * bgWeight(uv2m));\n" +
-            "    accum += texture2D(sTexture, uv2p).rgb * w2p;\n" +
-            "    accum += texture2D(sTexture, uv2m).rgb * w2m;\n" +
-            "    wSum += w2p + w2m;\n" +
+            "    acc += sampleTap(uv0 + o2, 0.0657);\n" +
+            "    acc += sampleTap(uv0 - o2, 0.0657);\n" +
             "    vec2 o3 = uTexelOffset * 5.0;\n" +
-            "    vec2 uv3p = clamp(uv0 + o3, 0.002, 0.998);\n" +
-            "    vec2 uv3m = clamp(uv0 - o3, 0.002, 0.998);\n" +
-            "    float w3p = 0.035 * (0.02 + 0.98 * bgWeight(uv3p));\n" +
-            "    float w3m = 0.035 * (0.02 + 0.98 * bgWeight(uv3m));\n" +
-            "    accum += texture2D(sTexture, uv3p).rgb * w3p;\n" +
-            "    accum += texture2D(sTexture, uv3m).rgb * w3m;\n" +
-            "    wSum += w3p + w3m;\n" +
-            "    gl_FragColor = vec4(accum / max(wSum, 0.0001), 1.0);\n" +
+            "    acc += sampleTap(uv0 + o3, 0.0327);\n" +
+            "    acc += sampleTap(uv0 - o3, 0.0327);\n" +
+            "    if (acc.a > 0.001) {\n" +
+            "        vec3 color = acc.rgb / acc.a;\n" +
+            "        float outA = clamp(acc.a * 1.45, 0.0, 1.0);\n" +
+            "        gl_FragColor = vec4(color * outA, outA);\n" +
+            "    } else {\n" +
+            "        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);\n" +
+            "    }\n" +
             "}\n";
 
     private static final String COMPOSITE_FRAGMENT_SHADER =
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" +
+            "precision highp float;\n" +
+            "#else\n" +
             "precision mediump float;\n" +
+            "#endif\n" +
             "varying vec2 vTextureCoord;\n" +
             "uniform sampler2D sTexture;\n" +
             "uniform sampler2D bTexture;\n" +
             "uniform sampler2D mTexture;\n" +
-            "uniform vec2 uMaskTexel;\n" +
+            "uniform vec2 uMaskStep;\n" +
             "uniform float uBlurMix;\n" +
+            "vec2 sampleBilateral(vec2 uv, vec3 centerRgb, float spatialW) {\n" +
+            "    vec2 cUv = clamp(uv, 0.002, 0.998);\n" +
+            "    vec3 sampleRgb = texture2D(sTexture, cUv).rgb;\n" +
+            "    vec3 d = sampleRgb - centerRgb;\n" +
+            "    float w = spatialW * exp(-dot(d, d) * 32.0);\n" +
+            "    float m = texture2D(mTexture, vec2(cUv.x, 1.0 - cUv.y)).a;\n" +
+            "    return vec2(m * w, w);\n" +
+            "}\n" +
             "void main() {\n" +
-            "    vec3 sharp = texture2D(sTexture, vTextureCoord).rgb;\n" +
-            "    vec3 blurred = texture2D(bTexture, vTextureCoord).rgb;\n" +
-            "    vec2 mUv = vec2(vTextureCoord.x, 1.0 - vTextureCoord.y);\n" +
-            "    float m = texture2D(mTexture, mUv).a * 0.40;\n" +
-            "    m += texture2D(mTexture, clamp(mUv + vec2(uMaskTexel.x, 0.0), 0.0, 1.0)).a * 0.15;\n" +
-            "    m += texture2D(mTexture, clamp(mUv - vec2(uMaskTexel.x, 0.0), 0.0, 1.0)).a * 0.15;\n" +
-            "    m += texture2D(mTexture, clamp(mUv + vec2(0.0, uMaskTexel.y), 0.0, 1.0)).a * 0.15;\n" +
-            "    m += texture2D(mTexture, clamp(mUv - vec2(0.0, uMaskTexel.y), 0.0, 1.0)).a * 0.15;\n" +
-            "    float fg = smoothstep(0.30, 0.76, m);\n" +
+            "    vec2 uv = vTextureCoord;\n" +
+            "    vec3 sharp = texture2D(sTexture, uv).rgb;\n" +
+            "    vec4 blurSample = texture2D(bTexture, uv);\n" +
+            "    vec3 blurred = blurSample.a > 0.01 ? clamp(blurSample.rgb / blurSample.a, 0.0, 1.0) : sharp;\n" +
+            "    vec2 dx = vec2(uMaskStep.x, 0.0);\n" +
+            "    vec2 dy = vec2(0.0, uMaskStep.y);\n" +
+            "    vec2 acc = vec2(texture2D(mTexture, vec2(uv.x, 1.0 - uv.y)).a * 0.25, 0.25);\n" +
+            "    acc += sampleBilateral(uv + dx, sharp, 0.125);\n" +
+            "    acc += sampleBilateral(uv - dx, sharp, 0.125);\n" +
+            "    acc += sampleBilateral(uv + dy, sharp, 0.125);\n" +
+            "    acc += sampleBilateral(uv - dy, sharp, 0.125);\n" +
+            "    acc += sampleBilateral(uv + dx + dy, sharp, 0.0625);\n" +
+            "    acc += sampleBilateral(uv + dx - dy, sharp, 0.0625);\n" +
+            "    acc += sampleBilateral(uv - dx + dy, sharp, 0.0625);\n" +
+            "    acc += sampleBilateral(uv - dx - dy, sharp, 0.0625);\n" +
+            "    float refinedMask = acc.x / max(acc.y, 0.0001);\n" +
+            "    float fg = smoothstep(0.42, 0.80, refinedMask);\n" +
             "    vec3 bgColor = mix(sharp, blurred, uBlurMix);\n" +
             "    gl_FragColor = vec4(mix(bgColor, sharp, fg), 1.0);\n" +
             "}\n";
@@ -140,13 +156,13 @@ final class RoundVideoPortraitBlur {
     private final int blurTexHandle;
     private final int blurMaskHandle;
     private final int blurOffsetHandle;
-    private final int blurUseMaskHandle;
+    private final int blurFirstPassHandle;
 
     private final int compositeProgram;
     private final int compSharpHandle;
     private final int compBlurHandle;
     private final int compMaskHandle;
-    private final int compMaskTexelHandle;
+    private final int compMaskStepHandle;
     private final int compBlurMixHandle;
 
     private final ByteBuffer readPixelsBuffer;
@@ -156,13 +172,14 @@ final class RoundVideoPortraitBlur {
     private final Object maskLock = new Object();
 
     private Segmenter segmenter;
+    private float[] rawMaskFloats;
     private float[] smoothedMask;
     private byte[] pendingMaskBytes;
     private ByteBuffer maskUploadBuffer;
     private int pendingMaskWidth;
     private int pendingMaskHeight;
-    private int uploadedMaskWidth = SEG_SIZE;
-    private int uploadedMaskHeight = SEG_SIZE;
+    private int uploadedMaskWidth = 256;
+    private int uploadedMaskHeight = 256;
     private boolean maskDirty;
     private boolean hasMaskHistory;
     private boolean hasMaskUploaded;
@@ -183,19 +200,19 @@ final class RoundVideoPortraitBlur {
         blurTexHandle = GLES20.glGetUniformLocation(blurProgram, "sTexture");
         blurMaskHandle = GLES20.glGetUniformLocation(blurProgram, "mTexture");
         blurOffsetHandle = GLES20.glGetUniformLocation(blurProgram, "uTexelOffset");
-        blurUseMaskHandle = GLES20.glGetUniformLocation(blurProgram, "uUseMask");
+        blurFirstPassHandle = GLES20.glGetUniformLocation(blurProgram, "uFirstPass");
 
         compositeProgram = linkProgram(VERTEX_SHADER, COMPOSITE_FRAGMENT_SHADER);
         compSharpHandle = GLES20.glGetUniformLocation(compositeProgram, "sTexture");
         compBlurHandle = GLES20.glGetUniformLocation(compositeProgram, "bTexture");
         compMaskHandle = GLES20.glGetUniformLocation(compositeProgram, "mTexture");
-        compMaskTexelHandle = GLES20.glGetUniformLocation(compositeProgram, "uMaskTexel");
+        compMaskStepHandle = GLES20.glGetUniformLocation(compositeProgram, "uMaskStep");
         compBlurMixHandle = GLES20.glGetUniformLocation(compositeProgram, "uBlurMix");
 
         GLES20.glGenTextures(textures.length, textures, 0);
         createRgbaTexture(TEX_RAW, outputSize, outputSize);
         createRgbaTexture(TEX_SEG_INPUT, SEG_SIZE, SEG_SIZE);
-        createAlphaTexture(TEX_MASK, SEG_SIZE, SEG_SIZE);
+        createAlphaTexture(TEX_MASK, uploadedMaskWidth, uploadedMaskHeight);
         createRgbaTexture(TEX_BLUR_A, blurSize, blurSize);
         createRgbaTexture(TEX_BLUR_B, blurSize, blurSize);
         createRgbaTexture(TEX_COMPOSITE, outputSize, outputSize);
@@ -214,7 +231,7 @@ final class RoundVideoPortraitBlur {
         segBitmap = Bitmap.createBitmap(SEG_SIZE, SEG_SIZE, Bitmap.Config.ARGB_8888);
         segExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "RoundVideoPortraitSeg");
-            t.setPriority(Thread.NORM_PRIORITY - 1);
+            t.setPriority(Thread.NORM_PRIORITY + 1);
             return t;
         });
 
@@ -271,12 +288,13 @@ final class RoundVideoPortraitBlur {
         uploadPendingMaskIfNeeded();
 
         if (!hasMaskUploaded) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
             return textures[TEX_RAW];
         }
 
         float s = strength;
-        float radius1 = 0.85f + s * 1.95f;
-        float radius2 = 1.25f + s * 3.85f;
+        float radius1 = 0.75f + s * 1.45f;
+        float radius2 = s * 2.80f;
         float texel = 1.0f / blurSize;
 
         runBlurPass(
@@ -294,12 +312,12 @@ final class RoundVideoPortraitBlur {
                 frameBuffers[FBO_BLUR_B],
                 0f,
                 radius1 * texel,
-                1.0f,
+                0.0f,
                 vertexBuffer,
                 textureBuffer
         );
 
-        if (s > 0.12f) {
+        if (radius2 > 0.05f) {
             runBlurPass(
                     textures[TEX_BLUR_B],
                     frameBuffers[FBO_BLUR_A],
@@ -337,12 +355,9 @@ final class RoundVideoPortraitBlur {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[TEX_MASK]);
         GLES20.glUniform1i(compMaskHandle, 2);
 
-        GLES20.glUniform2f(
-                compMaskTexelHandle,
-                1.25f / Math.max(1, uploadedMaskWidth),
-                1.25f / Math.max(1, uploadedMaskHeight)
-        );
-        float blurMix = 0.25f + 0.75f * s;
+        float bilateralStep = 2.2f / Math.max(1, outputSize);
+        GLES20.glUniform2f(compMaskStepHandle, bilateralStep, bilateralStep);
+        float blurMix = 0.30f + 0.70f * s;
         GLES20.glUniform1f(compBlurMixHandle, blurMix);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
 
@@ -397,29 +412,52 @@ final class RoundVideoPortraitBlur {
                             ByteBuffer buf = mask.getBuffer();
                             if (buf == null || count <= 0) return;
                             buf.rewind();
+                            if (rawMaskFloats == null || rawMaskFloats.length != count) {
+                                rawMaskFloats = new float[count];
+                            }
+                            FloatBuffer fb = buf.asFloatBuffer();
+                            if (fb.remaining() >= count) {
+                                fb.get(rawMaskFloats, 0, count);
+                            } else {
+                                for (int i = 0; i < count; i++) {
+                                    rawMaskFloats[i] = buf.getFloat();
+                                }
+                            }
                             synchronized (maskLock) {
                                 if (smoothedMask == null || smoothedMask.length != count) {
                                     smoothedMask = new float[count];
                                     pendingMaskBytes = new byte[count];
                                     hasMaskHistory = false;
                                 }
-                                for (int i = 0; i < count; i++) {
-                                    float conf = buf.getFloat();
-                                    float value;
-                                    if (hasMaskHistory) {
+                                if (hasMaskHistory) {
+                                    for (int i = 0; i < count; i++) {
+                                        float conf = rawMaskFloats[i];
                                         float prev = smoothedMask[i];
-                                        float alpha = Math.abs(conf - prev) > 0.22f ? 0.72f : 0.40f;
-                                        value = prev + alpha * (conf - prev);
-                                    } else {
-                                        value = conf;
+                                        float diff = Math.abs(conf - prev);
+                                        float value;
+                                        if (diff > 0.14f) {
+                                            value = conf;
+                                        } else {
+                                            float alpha = 0.65f + (diff / 0.14f) * 0.35f;
+                                            value = prev + alpha * (conf - prev);
+                                        }
+                                        smoothedMask[i] = value;
+                                        int b = (int) (value * 255f + 0.5f);
+                                        if (b < 0) b = 0;
+                                        else if (b > 255) b = 255;
+                                        pendingMaskBytes[i] = (byte) b;
                                     }
-                                    smoothedMask[i] = value;
-                                    int b = (int) (value * 255f + 0.5f);
-                                    if (b < 0) b = 0;
-                                    else if (b > 255) b = 255;
-                                    pendingMaskBytes[i] = (byte) b;
+                                } else {
+                                    for (int i = 0; i < count; i++) {
+                                        float value = rawMaskFloats[i];
+                                        smoothedMask[i] = value;
+                                        int b = (int) (value * 255f + 0.5f);
+                                        if (b < 0) b = 0;
+                                        else if (b > 255) b = 255;
+                                        pendingMaskBytes[i] = (byte) b;
+                                    }
+                                    hasMaskHistory = true;
                                 }
-                                hasMaskHistory = true;
                                 pendingMaskWidth = w;
                                 pendingMaskHeight = h;
                                 maskDirty = true;
@@ -491,7 +529,7 @@ final class RoundVideoPortraitBlur {
             int targetFboId,
             float offsetX,
             float offsetY,
-            float useMask,
+            float firstPass,
             @NonNull FloatBuffer vertexBuffer,
             @NonNull FloatBuffer textureBuffer
     ) {
@@ -509,7 +547,7 @@ final class RoundVideoPortraitBlur {
         GLES20.glUniform1i(blurMaskHandle, 1);
 
         GLES20.glUniform2f(blurOffsetHandle, offsetX, offsetY);
-        GLES20.glUniform1f(blurUseMaskHandle, useMask);
+        GLES20.glUniform1f(blurFirstPassHandle, firstPass);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
     }
 
