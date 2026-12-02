@@ -22,8 +22,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Real-time iPhone-style portrait background blur for Telegram 13.4+ round videos.
  * Tuned for high-performance Snapdragon / Adreno GPUs: runs ML Kit Selfie Segmentation
  * asynchronously on a 224x224 upright copy with minimal submission throttle (6ms),
- * applies true 100% background premultiplied 4-pass halo-free bokeh with optical aperture
- * scaling (f/4.0 - f/1.4), and refines the silhouette via a gradient-guided bilateral + edge-trim shader.
+ * applies true 100% background premultiplied 4-pass halo-free bokeh with moderately softened
+ * optical aperture scaling (f/4.0 - f/1.4), and refines the silhouette via a gradient-guided
+ * bilateral + edge-trim shader.
  */
 final class RoundVideoPortraitBlur {
 
@@ -306,9 +307,9 @@ final class RoundVideoPortraitBlur {
         }
 
         float s = strength;
-        float curve = (float) Math.pow(s, 0.70);
-        float radius1 = 1.15f + curve * 1.30f;
-        float radius2 = 0.85f + curve * 2.40f;
+        float curve = (float) Math.pow(s, 0.78);
+        float radius1 = 0.92f + curve * 0.95f;
+        float radius2 = 0.68f + curve * 1.75f;
         float texel = 1.0f / blurSize;
 
         runBlurPass(
