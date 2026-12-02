@@ -20,14 +20,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Real-time iPhone-style portrait background blur for Telegram 13.4+ round videos.
- * Runs ML Kit Selfie Segmentation asynchronously on a 192x192 upright copy,
+ * Tuned for high-performance Snapdragon / Adreno GPUs: runs ML Kit Selfie Segmentation
+ * asynchronously on a 224x224 upright copy with minimal submission throttle (6ms),
  * applies true 100% background premultiplied 4-pass halo-free bokeh with optical aperture
- * scaling (f/4.0 - f/1.4), and refines the silhouette via a joint bilateral + edge-trim shader.
+ * scaling (f/4.0 - f/1.4), and refines the silhouette via a gradient-guided bilateral + edge-trim shader.
  */
 final class RoundVideoPortraitBlur {
 
-    private static final int SEG_SIZE = 192;
-    private static final long MIN_SEG_INTERVAL_NS = 14_000_000L;
+    private static final int SEG_SIZE = 224;
+    private static final long MIN_SEG_INTERVAL_NS = 6_000_000L;
 
     private static final int TEX_RAW = 0;
     private static final int TEX_SEG_INPUT = 1;
@@ -115,36 +116,44 @@ final class RoundVideoPortraitBlur {
             "uniform vec2 uMaskStep;\n" +
             "uniform float uEdgeLow;\n" +
             "uniform float uEdgeHigh;\n" +
-            "vec3 sampleBilateral(vec2 uv, vec3 centerRgb, float spatialW) {\n" +
+            "vec3 sampleBilateral(vec2 uv, vec3 centerRgb, float centerLuma, float spatialW) {\n" +
             "    vec2 cUv = clamp(uv, 0.002, 0.998);\n" +
             "    vec3 sampleRgb = texture2D(sTexture, cUv).rgb;\n" +
             "    vec3 d = sampleRgb - centerRgb;\n" +
-            "    float w = spatialW * exp(-dot(d, d) * 14.0);\n" +
+            "    float luma = dot(sampleRgb, vec3(0.299, 0.587, 0.114));\n" +
+            "    float lumaDiff = abs(luma - centerLuma);\n" +
+            "    float w = spatialW * exp(-dot(d, d) * 18.0 - lumaDiff * 8.0);\n" +
             "    float m = texture2D(mTexture, vec2(cUv.x, 1.0 - cUv.y)).a;\n" +
             "    return vec3(m * w, w, m);\n" +
             "}\n" +
             "void main() {\n" +
             "    vec2 uv = vTextureCoord;\n" +
             "    vec3 sharp = texture2D(sTexture, uv).rgb;\n" +
+            "    float centerLuma = dot(sharp, vec3(0.299, 0.587, 0.114));\n" +
             "    vec4 blurSample = texture2D(bTexture, uv);\n" +
             "    vec3 blurred = blurSample.a > 0.01 ? clamp(blurSample.rgb / blurSample.a, 0.0, 1.0) : sharp;\n" +
             "    vec2 dx = vec2(uMaskStep.x, 0.0);\n" +
             "    vec2 dy = vec2(0.0, uMaskStep.y);\n" +
             "    float centerMask = texture2D(mTexture, vec2(uv.x, 1.0 - uv.y)).a;\n" +
-            "    vec2 acc = vec2(centerMask * 0.25, 0.25);\n" +
-            "    vec3 s1 = sampleBilateral(uv + dx, sharp, 0.125);\n" +
-            "    vec3 s2 = sampleBilateral(uv - dx, sharp, 0.125);\n" +
-            "    vec3 s3 = sampleBilateral(uv + dy, sharp, 0.125);\n" +
-            "    vec3 s4 = sampleBilateral(uv - dy, sharp, 0.125);\n" +
+            "    vec2 acc = vec2(centerMask * 0.36, 0.36);\n" +
+            "    vec3 s1 = sampleBilateral(uv + dx, sharp, centerLuma, 0.16);\n" +
+            "    vec3 s2 = sampleBilateral(uv - dx, sharp, centerLuma, 0.16);\n" +
+            "    vec3 s3 = sampleBilateral(uv + dy, sharp, centerLuma, 0.16);\n" +
+            "    vec3 s4 = sampleBilateral(uv - dy, sharp, centerLuma, 0.16);\n" +
             "    acc += s1.xy + s2.xy + s3.xy + s4.xy;\n" +
-            "    acc += sampleBilateral(uv + dx + dy, sharp, 0.0625).xy;\n" +
-            "    acc += sampleBilateral(uv + dx - dy, sharp, 0.0625).xy;\n" +
-            "    acc += sampleBilateral(uv - dx + dy, sharp, 0.0625).xy;\n" +
-            "    acc += sampleBilateral(uv - dx - dy, sharp, 0.0625).xy;\n" +
             "    float refinedMask = acc.x / max(acc.y, 0.0001);\n" +
+            "    float maxCardinal = max(max(s1.z, s2.z), max(s3.z, s4.z));\n" +
             "    float minCardinal = min(min(s1.z, s2.z), min(s3.z, s4.z));\n" +
-            "    float trimFactor = 0.42 * (1.0 - smoothstep(0.70, 0.94, refinedMask));\n" +
-            "    float trimmedMask = mix(refinedMask, min(refinedMask, (refinedMask + minCardinal) * 0.5), trimFactor);\n" +
+            "    float luma1 = dot(texture2D(sTexture, clamp(uv + dx, 0.002, 0.998)).rgb, vec3(0.299, 0.587, 0.114));\n" +
+            "    float luma2 = dot(texture2D(sTexture, clamp(uv - dx, 0.002, 0.998)).rgb, vec3(0.299, 0.587, 0.114));\n" +
+            "    float luma3 = dot(texture2D(sTexture, clamp(uv + dy, 0.002, 0.998)).rgb, vec3(0.299, 0.587, 0.114));\n" +
+            "    float luma4 = dot(texture2D(sTexture, clamp(uv - dy, 0.002, 0.998)).rgb, vec3(0.299, 0.587, 0.114));\n" +
+            "    float edgeGrad = max(max(abs(luma1 - luma2), abs(luma3 - luma4)), abs(centerLuma - 0.25 * (luma1 + luma2 + luma3 + luma4)));\n" +
+            "    float edgeLock = 1.0 - smoothstep(0.05, 0.26, edgeGrad);\n" +
+            "    float motionBridge = 0.24 * edgeLock * (1.0 - smoothstep(0.05, 0.35, refinedMask));\n" +
+            "    float bridgedMask = max(refinedMask, min(maxCardinal, refinedMask + motionBridge));\n" +
+            "    float trimFactor = 0.50 * edgeLock * (1.0 - smoothstep(0.66, 0.94, bridgedMask));\n" +
+            "    float trimmedMask = mix(bridgedMask, min(bridgedMask, (bridgedMask + minCardinal) * 0.5), trimFactor);\n" +
             "    float fg = smoothstep(uEdgeLow, uEdgeHigh, trimmedMask);\n" +
             "    gl_FragColor = vec4(mix(blurred, sharp, fg), 1.0);\n" +
             "}\n";
@@ -183,8 +192,8 @@ final class RoundVideoPortraitBlur {
     private ByteBuffer maskUploadBuffer;
     private int pendingMaskWidth;
     private int pendingMaskHeight;
-    private int uploadedMaskWidth = 256;
-    private int uploadedMaskHeight = 256;
+    private int uploadedMaskWidth = SEG_SIZE;
+    private int uploadedMaskHeight = SEG_SIZE;
     private boolean maskDirty;
     private boolean hasMaskUploaded;
     private long lastSegSubmitNs;
@@ -288,8 +297,8 @@ final class RoundVideoPortraitBlur {
             return textures[TEX_RAW];
         }
 
-        maybeSubmitSegmentation(vertexBuffer, textureBuffer);
         uploadPendingMaskIfNeeded();
+        maybeSubmitSegmentation(vertexBuffer, textureBuffer);
 
         if (!hasMaskUploaded) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
@@ -359,10 +368,10 @@ final class RoundVideoPortraitBlur {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[TEX_MASK]);
         GLES20.glUniform1i(compMaskHandle, 2);
 
-        float bilateralStep = 2.4f / Math.max(1, outputSize);
+        float bilateralStep = 2.8f / Math.max(1, outputSize);
         GLES20.glUniform2f(compMaskStepHandle, bilateralStep, bilateralStep);
-        float edgeLow = 0.48f + 0.10f * s;
-        float edgeHigh = 0.80f + 0.08f * s;
+        float edgeLow = 0.52f + 0.10f * s;
+        float edgeHigh = 0.81f + 0.08f * s;
         GLES20.glUniform1f(compEdgeLowHandle, edgeLow);
         GLES20.glUniform1f(compEdgeHighHandle, edgeHigh);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
